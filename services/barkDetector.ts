@@ -64,8 +64,26 @@ export interface DetectorConfig {
   hysteresisDb: number;
   /** Minimum gap between two counted barks, so one bark isn't counted twice. */
   refractoryMs: number;
-  /** Ignore everything until the floor has been primed from real samples. */
-  warmupMs: number;
+  /**
+   * Arming phase — nothing is detected until the room level has settled.
+   *
+   * The old fixed 1.5 s warm-up primed the floor from whatever the mic produced
+   * first. But the first few hundred ms after a recorder starts are not the
+   * room: Android fades the input in over ~300 ms (AOSP AudioSource
+   * kAutoRampDurationUs), and OEM gain control can keep moving for seconds.
+   * Priming from that ramp left the floor 10-20 dB too low, so for the next few
+   * seconds *anything* — the phone being set down, the volume button — read as
+   * a loud bark. That was the "it triggers as soon as I start" bug.
+   *
+   * Now: discard `startupDiscardMs`, then wait until the median level of the
+   * last `stabilityWindowMs` agrees with the window before it to within
+   * `stabilityToleranceDb`, and only then prime the floor (from the median of
+   * both windows). If the room never settles, arm anyway after `maxArmingMs`.
+   */
+  startupDiscardMs: number;
+  stabilityWindowMs: number;
+  stabilityToleranceDb: number;
+  maxArmingMs: number;
 }
 
 export const DEFAULT_DETECTOR_CONFIG: DetectorConfig = {
@@ -76,8 +94,24 @@ export const DEFAULT_DETECTOR_CONFIG: DetectorConfig = {
   maxBurstMs: 2000,
   hysteresisDb: 5,
   refractoryMs: 350,
-  warmupMs: 1500,
+  startupDiscardMs: 500,
+  stabilityWindowMs: 1000,
+  stabilityToleranceDb: 1.5,
+  maxArmingMs: 8000,
 };
+
+/**
+ * Per-frame options supplied by the caller.
+ *
+ * `suppressed` marks frames the detector must neither detect on nor learn
+ * from: while the app's own calming clip is playing (the mic hears it, and the
+ * words in it look exactly like barks), and briefly after a hardware volume
+ * change (handling the phone is loud at the mic). The *policy* for when to
+ * suppress lives in barkPipeline.ts; the detector only obeys the flag.
+ */
+export interface PushOptions {
+  suppressed?: boolean;
+}
 
 /** Sensitivity slider bounds, in dB of SNR. Lower delta = more sensitive. */
 export const SENSITIVITY_MIN_DB = 6;
@@ -95,11 +129,12 @@ const FLOOR_ALPHA_DOWN = 0.3;
 const FLOOR_ALPHA_UP = 0.02;
 
 /**
- * Percentile of the warm-up samples used to prime the floor. Using a low
- * percentile rather than the mean keeps the initial estimate on the quiet
- * baseline even if the user starts a session mid-noise.
+ * Percentile of the settled arming samples used to prime the floor. The median
+ * rather than a low percentile: arming only completes once the level is
+ * steady, so there is no start-up ramp left to dodge, and a low percentile
+ * would start the session with the floor below the room — i.e. over-sensitive.
  */
-const PRIME_PERCENTILE = 0.25;
+const PRIME_PERCENTILE = 0.5;
 
 /**
  * Sentinel for "no signal". expo-av and expo-audio both report -160 for silence.
@@ -137,8 +172,10 @@ export type RejectionReason =
   | 'sustained'
   /** Within the refractory window of the previous bark. */
   | 'refractory'
-  /** Still priming the noise floor from real samples. */
-  | 'warmup';
+  /** Still arming: waiting for the room level to settle before priming. */
+  | 'warmup'
+  /** Caller marked the frame suppressed (own playback, volume change). */
+  | 'suppressed';
 
 export interface DetectorFrame {
   /** Calibrated dBFS for this frame. */
@@ -169,10 +206,14 @@ export interface DetectorFrame {
   nearMiss: NearMiss | null;
   /** dB rise over the attack window. Diagnostic for tuning attackDeltaDb. */
   attackDb: number;
+  /** False until the arming phase has primed the noise floor. */
+  armed: boolean;
+  /** True if the caller suppressed this frame. */
+  suppressed: boolean;
 }
 
 export interface NearMiss {
-  reason: Exclude<RejectionReason, 'below_trigger' | 'warmup'>;
+  reason: Exclude<RejectionReason, 'below_trigger' | 'warmup' | 'suppressed'>;
   snrDb: number;
   attackDb: number;
   /** Time the burst held above release before rejection, ms. 0 if it never opened. */
@@ -226,7 +267,8 @@ export class BarkDetector {
   private elapsedMs = 0;
   private msSinceLastBark = Number.POSITIVE_INFINITY;
   private lastLevel: number | null = null;
-  private primeSamples: number[] = [];
+  /** Arming samples (post-discard, signal-bearing, unsuppressed) with timestamps. */
+  private primeSamples: { db: number; tMs: number }[] = [];
   private primed = false;
   /** Burst length of the most recent rejected candidate, for the near-miss report. */
   private lastRejectedDurationMs = 0;
@@ -261,8 +303,9 @@ export class BarkDetector {
     return this.noiseFloorDb;
   }
 
+  /** True until the arming phase has primed the floor. */
   get isWarmingUp(): boolean {
-    return this.elapsedMs < this.config.warmupMs;
+    return !this.primed;
   }
 
   /**
@@ -273,32 +316,22 @@ export class BarkDetector {
    * FRAME_MS, but the caller should pass the measured value: expo-av does not
    * guarantee the requested interval, and assuming 50 ms when frames actually
    * arrive every 100 ms would silently double every duration gate — minBurst,
-   * refractory and warm-up alike.
+   * refractory and arming alike.
    */
-  push(rawDb: number, deltaMs: number = FRAME_MS): DetectorFrame {
+  push(
+    rawDb: number,
+    deltaMs: number = FRAME_MS,
+    options: PushOptions = {},
+  ): DetectorFrame {
     this.elapsedMs += deltaMs;
     this.msSinceLastBark += deltaMs;
+    const suppressed = options.suppressed === true;
 
     // -160 means the platform gave us nothing this frame.
     const hasSignal = rawDb > SILENCE_DB;
     const db = hasSignal ? rawDb : this.noiseFloorDb;
 
-    // --- warm-up: prime the floor from real samples ---------------------------
-    // Starting from a fixed -60 and easing upward at FLOOR_ALPHA_UP would leave
-    // the floor ~15 dB too low for the first several seconds in a loud room,
-    // i.e. wildly over-sensitive exactly when the user has just hit Start.
-    if (!this.primed) {
-      if (hasSignal) this.primeSamples.push(rawDb);
-      if (this.elapsedMs >= this.config.warmupMs) {
-        if (this.primeSamples.length > 0) {
-          this.noiseFloorDb = this.clampFloor(
-            percentile(this.primeSamples, PRIME_PERCENTILE),
-          );
-        }
-        this.primeSamples = [];
-        this.primed = true;
-      }
-    }
+    if (!this.primed) this.arm(rawDb, hasSignal && !suppressed);
 
     const triggerDeltaDb = this.triggerDeltaDb;
     const triggerDb = this.noiseFloorDb + triggerDeltaDb;
@@ -312,7 +345,15 @@ export class BarkDetector {
     let bark: ConfirmedBark | null = null;
     let rejection: RejectionReason | null = null;
 
-    if (this.candidate) {
+    if (suppressed) {
+      // Drop any open candidate without emitting it. A candidate that already
+      // confirmed has had its bark emitted; this just ends its tail.
+      if (this.candidate) {
+        this.lastRejectedDurationMs = this.candidate.durationMs;
+        this.candidate = null;
+      }
+      rejection = 'suppressed';
+    } else if (this.candidate) {
       const outcome = this.advanceCandidate(db, snrDb, releaseDb, deltaMs);
       bark = outcome.bark;
       rejection = outcome.rejection;
@@ -329,7 +370,7 @@ export class BarkDetector {
       }
     }
 
-    if (!this.candidate && hasSignal && this.primed) {
+    if (!this.candidate && hasSignal && this.primed && !suppressed) {
       // What the floor is allowed to learn from:
       //   * quiet frames                       — always
       //   * loud but steady frames             — yes: that's ambient noise the
@@ -367,9 +408,10 @@ export class BarkDetector {
       inCandidate: this.candidate !== null,
       bark,
       level: bark ? bark.level : this.lastLevel,
-      triggerProgress: this.primed
-        ? Math.max(0, Math.min(100, Math.round((snrDb / triggerDeltaDb) * 100)))
-        : 0,
+      triggerProgress:
+        this.primed && !suppressed
+          ? Math.max(0, Math.min(100, Math.round((snrDb / triggerDeltaDb) * 100)))
+          : 0,
       rejection,
       nearMiss: isNearMiss(rejection)
         ? {
@@ -380,7 +422,61 @@ export class BarkDetector {
           }
         : null,
       attackDb: round1(attackDb),
+      armed: this.primed,
+      suppressed,
     };
+  }
+
+  /**
+   * Arming step: collect settled samples and prime the floor once the room is
+   * steady. See `DetectorConfig.startupDiscardMs` for why this exists.
+   */
+  private arm(rawDb: number, usable: boolean): void {
+    const {
+      startupDiscardMs,
+      stabilityWindowMs,
+      stabilityToleranceDb,
+      maxArmingMs,
+    } = this.config;
+
+    if (usable && this.elapsedMs > startupDiscardMs) {
+      this.primeSamples.push({ db: rawDb, tMs: this.elapsedMs });
+    }
+
+    // Only the last two stability windows matter.
+    const keepFrom = this.elapsedMs - 2 * stabilityWindowMs;
+    while (this.primeSamples.length > 0 && this.primeSamples[0].tMs <= keepFrom) {
+      this.primeSamples.shift();
+    }
+
+    const timedOut = this.elapsedMs >= maxArmingMs;
+    const ready = this.elapsedMs >= startupDiscardMs + 2 * stabilityWindowMs;
+    if (!ready && !timedOut) return;
+
+    const split = this.elapsedMs - stabilityWindowMs;
+    const older = this.primeSamples.filter((s) => s.tMs <= split).map((s) => s.db);
+    const newer = this.primeSamples.filter((s) => s.tMs > split).map((s) => s.db);
+
+    // Each window needs a reasonable number of real samples to be judged.
+    const minSamples = 3;
+    const stable =
+      older.length >= minSamples &&
+      newer.length >= minSamples &&
+      Math.abs(percentile(newer, 0.5) - percentile(older, 0.5)) <=
+        stabilityToleranceDb;
+
+    if (!stable && !timedOut) return;
+
+    if (this.primeSamples.length > 0) {
+      this.noiseFloorDb = this.clampFloor(
+        percentile(
+          this.primeSamples.map((s) => s.db),
+          PRIME_PERCENTILE,
+        ),
+      );
+    }
+    this.primeSamples = [];
+    this.primed = true;
   }
 
   /**
@@ -550,7 +646,10 @@ const normaliseConfig = (config: DetectorConfig): DetectorConfig => {
 const isNearMiss = (
   reason: RejectionReason | null,
 ): reason is NearMiss['reason'] =>
-  reason !== null && reason !== 'below_trigger' && reason !== 'warmup';
+  reason !== null &&
+  reason !== 'below_trigger' &&
+  reason !== 'warmup' &&
+  reason !== 'suppressed';
 
 const round1 = (value: number): number => Math.round(value * 10) / 10;
 

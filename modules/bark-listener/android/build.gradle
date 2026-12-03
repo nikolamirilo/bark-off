@@ -1,0 +1,31 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'expo.modules.barklistener'
+version = '1.0.0'
+
+android {
+  namespace "expo.modules.barklistener"
+  defaultConfig {
+    versionCode 1
+    versionName "1.0.0"
+  }
+  lintOptions {
+    abortOnError false
+  }
+}
+
+repositories {
+  google()
+  mavenCentral()
+}
+
+dependencies {
+  // On-device audio classification. Runs YAMNet (assets/yamnet.tflite, the
+  // official MediaPipe float32 build, 4,126,810 bytes,
+  // sha256 4d8b4a53282dc83ef04e3e7dbc4fbc98082e34e44ed798e16c3a0cdd4c584faf).
+  implementation 'com.google.mediapipe:tasks-audio:0.10.35'
+  implementation 'androidx.core:core:1.13.1'
+}

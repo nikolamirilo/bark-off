@@ -54,6 +54,17 @@ export interface BarkEvent {
   noiseFloorDb: number;
   /** How long the burst lasted, ms. */
   durationMs: number;
+  /**
+   * On-device classifier's confidence (0-1) that the sound was a dog. Absent
+   * when no classifier ran (Expo Go, older sessions) or it never answered.
+   */
+  dogScore?: number;
+  /**
+   * How the bark was confirmed: "dog" — the classifier heard a dog;
+   * "timeout" — the classifier was too slow, so it was counted anyway;
+   * "no_classifier" — loudness only.
+   */
+  dogCheck?: "dog" | "timeout" | "no_classifier";
   soundPlayed: boolean;
   recordingId?: string;
 }

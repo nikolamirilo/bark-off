@@ -2,7 +2,7 @@
  * Detector tests, driven by synthetic dB traces.
  *
  * Uses node:test so it runs with zero extra dependencies:
- *   node --experimental-strip-types --test services/__tests__/barkDetector.test.ts
+ *   npm test
  *
  * Every trace is expressed in FRAME_MS steps. `noise()` gives a stationary room,
  * `burst()` overlays a bark-shaped envelope (fast attack, decay).
@@ -11,8 +11,8 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   BarkDetector,
-  ConfirmedBark,
-  DetectorConfig,
+  type ConfirmedBark,
+  type DetectorConfig,
   FRAME_MS,
   deltaToSensitivityPercent,
   normaliseExpoAvMetering,
@@ -430,5 +430,142 @@ describe("sensitivity mapping", () => {
   it("clamps out-of-range input", () => {
     assert.equal(sensitivityPercentToDelta(-50), sensitivityPercentToDelta(0));
     assert.equal(sensitivityPercentToDelta(500), sensitivityPercentToDelta(100));
+  });
+});
+
+describe("arming (start-up reliability)", () => {
+  /** Mic fade-in: climbs linearly from -90 dBFS to the room over `ms`. */
+  const fadeIn = (ms: number, room: number) => {
+    const n = frames(ms);
+    return Array.from({ length: n }, (_, i) => -90 + ((room + 90) * i) / n);
+  };
+  /** Ordinary non-bark thump (phone set down): +12 dB for 200 ms. */
+  const thump = (room: number) => [room + 12, room + 12, room + 10, room + 8];
+
+  it("does not prime the floor from the mic's fade-in", () => {
+    for (const rampMs of [300, 500, 700, 1200]) {
+      const rng = makeRng(100 + rampMs);
+      const trace = [...fadeIn(rampMs, -48), ...noise(6000, -48, 1.5, rng)];
+      const detector = new BarkDetector();
+      let floorAtArm: number | null = null;
+      for (const db of trace) {
+        const frame = detector.push(db);
+        if (frame.armed && floorAtArm === null) floorAtArm = frame.noiseFloorDb;
+      }
+      assert.ok(floorAtArm !== null, `never armed with a ${rampMs} ms ramp`);
+      assert.ok(
+        Math.abs(floorAtArm! - -48) < 3,
+        `${rampMs} ms ramp: floor primed at ${floorAtArm!.toFixed(1)}, room is -48`,
+      );
+    }
+  });
+
+  it("does not turn a thump right after start into a bark", () => {
+    // The reported bug: start the session, handle the phone, get a Level 2.
+    const rng = makeRng(110);
+    const trace = [...fadeIn(700, -48), ...noise(9300, -48, 1.5, rng)];
+    const start = frames(2200);
+    thump(-48).forEach((db, i) => (trace[start + i] = db));
+    assert.equal(run(trace).barks.length, 0);
+  });
+
+  it("waits for gain control to settle before arming", () => {
+    // Gain climbs 12 dB over 4 s; a footstep lands mid-climb.
+    const rng = makeRng(111);
+    const trace = Array.from(
+      { length: frames(12_000) },
+      (_, i) => -60 + Math.min(12, ((i * FRAME_MS) / 4000) * 12) + (rng() * 2 - 1) * 1.5,
+    );
+    const step = frames(3000);
+    [-40, -40, -42, -44].forEach((db, i) => (trace[step + i] = db));
+    const bark = frames(9000);
+    burst(250, -26, -48).forEach((db, i) => (trace[bark + i] = db));
+    const { barks } = run(trace);
+    assert.equal(barks.length, 1, "only the real bark at 9 s should count");
+  });
+
+  it("arms anyway after maxArmingMs in a room that never settles", () => {
+    const trace = Array.from({ length: frames(10_000) }, (_, i) =>
+      i % 40 < 20 ? -50 : -40,
+    );
+    const detector = new BarkDetector();
+    let armedAt = -1;
+    trace.forEach((db, i) => {
+      if (detector.push(db).armed && armedAt < 0) armedAt = (i + 1) * FRAME_MS;
+    });
+    assert.ok(armedAt > 0 && armedAt <= 8000, `armed at ${armedAt} ms`);
+  });
+
+  it("still ignores a bark that arrives while arming", () => {
+    const rng = makeRng(112);
+    const trace = [
+      ...noise(1000, -50, 1, rng),
+      ...burst(250, -20, -50),
+      ...noise(1000, -50, 1, rng),
+    ];
+    assert.equal(run(trace).barks.length, 0);
+  });
+});
+
+describe("suppression (own playback, volume changes)", () => {
+  const runWith = (trace: number[], suppressed: (i: number) => boolean) => {
+    const detector = new BarkDetector();
+    const barks: ConfirmedBark[] = [];
+    const floors: number[] = [];
+    trace.forEach((db, i) => {
+      const frame = detector.push(db, FRAME_MS, { suppressed: suppressed(i) });
+      if (frame.bark) barks.push(frame.bark);
+      floors.push(frame.noiseFloorDb);
+    });
+    return { barks, floors };
+  };
+
+  /** The calming clip as heard by the mic: syllables at +18 dB, 4 Hz-ish. */
+  const speech = (ms: number, room: number) =>
+    Array.from({ length: frames(ms) }, (_, i) =>
+      (i * FRAME_MS) % 600 < 300 ? room + 18 : room - 10,
+    );
+
+  it("does not count the app's own clip as barks when suppressed", () => {
+    const rng = makeRng(120);
+    const trace = [...settle(-48, rng), ...speech(6000, -48), ...noise(2000, -48, 1, rng)];
+    const clipStart = frames(3000);
+    const clipEnd = clipStart + frames(6000);
+    const unsuppressed = runWith(trace, () => false);
+    const suppressed = runWith(trace, (i) => i >= clipStart && i < clipEnd);
+    assert.ok(unsuppressed.barks.length >= 5, "sanity: the clip alone looks like barks");
+    assert.equal(suppressed.barks.length, 0);
+  });
+
+  it("does not learn the floor from suppressed frames", () => {
+    const rng = makeRng(121);
+    const trace = [...settle(-50, rng), ...noise(10_000, -20, 1, rng)];
+    const { floors } = runWith(trace, (i) => i >= frames(3000));
+    assert.ok(
+      Math.abs(floors[floors.length - 1] - -50) < 3,
+      `floor moved to ${floors[floors.length - 1].toFixed(1)} while suppressed`,
+    );
+  });
+
+  it("detects a bark right after suppression ends", () => {
+    const rng = makeRng(122);
+    const trace = [
+      ...settle(-50, rng),
+      ...noise(2000, -50, 1, rng), // suppressed stretch
+      ...noise(500, -50, 1, rng),
+      ...burst(250, -22, -50),
+      ...noise(1000, -50, 1, rng),
+    ];
+    const start = frames(3000);
+    const { barks } = runWith(trace, (i) => i >= start && i < start + frames(2000));
+    assert.equal(barks.length, 1);
+  });
+
+  it("drops a candidate that is open when suppression starts", () => {
+    const rng = makeRng(123);
+    const trace = [...settle(-50, rng), ...noise(1000, -20, 1, rng), ...noise(1000, -50, 1, rng)];
+    // Candidate opens at 3000 ms; suppression begins one frame later.
+    const { barks } = runWith(trace, (i) => i >= frames(3000) + 1 && i < frames(4500));
+    assert.equal(barks.length, 0);
   });
 });
