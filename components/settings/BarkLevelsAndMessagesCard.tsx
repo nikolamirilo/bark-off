@@ -9,7 +9,7 @@ import {
   Spacing,
 } from "@/constants/Colors";
 import { audioService } from "@/services/audioService";
-import { normaliseExpoAvMetering } from "@/services/barkDetector";
+import { type LevelMeter, startLevelMeter } from "@/services/levelMeter";
 import { useAppStore, useRecordings, useSettings } from "@/store/appStore";
 import {
   BarkLevel,
@@ -19,9 +19,8 @@ import {
 } from "@/types";
 import Slider from "@react-native-community/slider";
 import { Audio } from "expo-av";
-import * as FileSystem from "expo-file-system/legacy";
 import React, { useEffect, useRef, useState } from "react";
-import { Alert, Platform, StyleSheet, Text, TouchableOpacity, View } from "react-native";
+import { Alert, StyleSheet, Text, TouchableOpacity, View } from "react-native";
 import {
   SENSITIVITY_MAX_DB,
   SENSITIVITY_MIN_DB,
@@ -29,8 +28,6 @@ import {
   describeNoiseFloor,
   deltaToSensitivityPercent,
 } from "./utils";
-
-const IS_ANDROID = Platform.OS === "android";
 
 /**
  * Headroom subtracted from a measured bark so the real thing comfortably clears
@@ -97,7 +94,7 @@ export function BarkLevelsAndMessagesCard() {
   const audioActivityRef = useRef<AudioActivity>(null);
   /** Live SNR (dB above the measured room floor) during calibration. */
   const [liveSnrDb, setLiveSnrDb] = useState(0);
-  const calibrationRecordingRef = useRef<Audio.Recording | null>(null);
+  const calibrationMeterRef = useRef<LevelMeter | null>(null);
   /**
    * All normalised samples from the current calibration run. The room floor and
    * the bark peak both come out of this one pass, which is why the user only has
@@ -145,30 +142,12 @@ export function BarkLevelsAndMessagesCard() {
   const getRecordingForLevel = (level: BarkLevel): Recording | undefined =>
     recordings.find((r) => r.level === level);
 
-  /**
-   * Stop the calibration recorder and delete its file. The clip is only ever read
-   * through the meter, never played back, so leaving it behind would accumulate
-   * ~1 MB per calibration minute in the cache.
-   */
+  /** Stop the calibration meter, if one is running. */
   const stopCalibrationRecording = async (): Promise<void> => {
-    const recording = calibrationRecordingRef.current;
-    if (!recording) return;
-    calibrationRecordingRef.current = null;
-
-    const uri = recording.getURI();
-    try {
-      recording.setOnRecordingStatusUpdate(null);
-      await recording.stopAndUnloadAsync();
-    } catch {
-      // already stopped
-    }
-    if (uri) {
-      try {
-        await FileSystem.deleteAsync(uri, { idempotent: true });
-      } catch (error) {
-        console.warn("Could not delete calibration recording:", error);
-      }
-    }
+    const meter = calibrationMeterRef.current;
+    if (!meter) return;
+    calibrationMeterRef.current = null;
+    await meter.stop();
   };
 
   // --- Sensitivity (Step 1) ---
@@ -247,23 +226,9 @@ export function BarkLevelsAndMessagesCard() {
         level: (levelIndex + 1) as BarkLevel,
       });
 
-      const { recording } = await Audio.Recording.createAsync({
-        ...Audio.RecordingOptionsPresets.HIGH_QUALITY,
-        isMeteringEnabled: true,
-      });
-      calibrationRecordingRef.current = recording;
-
-      // The user can tap stop while createAsync is still in flight, in which case
-      // stopCalibration already ran and found a null ref. Shut down immediately
-      // rather than leaving the mic open until the next calibration run.
-      if (audioActivityRef.current?.type !== "calibrate") {
-        await stopCalibrationRecording();
-        return;
-      }
-
-      recording.setOnRecordingStatusUpdate((status) => {
-        if (!status.isRecording || status.metering === undefined) return;
-        const db = normaliseExpoAvMetering(status.metering, IS_ANDROID);
+      // Same capture path as a listening session, so the measured dB maps
+      // 1:1 onto what the detector will see.
+      const meter = await startLevelMeter((db) => {
         if (db <= -160) return;
 
         calibrationSamplesRef.current.push(db);
@@ -275,7 +240,15 @@ export function BarkLevelsAndMessagesCard() {
           setLiveSnrDb(Math.max(0, Math.round(db - floor)));
         }
       });
-      await recording.setProgressUpdateInterval(50);
+      calibrationMeterRef.current = meter;
+
+      // The user can tap stop while the meter is still starting, in which case
+      // stopCalibration already ran and found a null ref. Shut down immediately
+      // rather than leaving the mic open until the next calibration run.
+      if (audioActivityRef.current?.type !== "calibrate") {
+        await stopCalibrationRecording();
+        return;
+      }
     } catch (error) {
       console.error("Error starting calibration:", error);
       Alert.alert("Error", "Could not start calibration recording.");

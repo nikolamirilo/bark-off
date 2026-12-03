@@ -15,8 +15,14 @@ import {
   FontWeights,
   Spacing,
 } from "@/constants/Colors";
-import { DetectorFrame } from "@/services/barkDetector";
-import { createBarkHandler, destroyBarkHandler } from "@/services/barkHandler";
+import { audioService } from "@/services/audioService";
+import {
+  createBarkHandler,
+  destroyBarkHandler,
+  type ListeningStatus,
+  type ListeningUpdate,
+} from "@/services/barkHandler";
+import type { BarkDecision } from "@/services/barkPipeline";
 import { generateReport } from "@/services/reportService";
 import { useAppStore } from "@/store/appStore";
 import { BarkEvent, BarkLevel } from "@/types";
@@ -35,6 +41,39 @@ import {
 } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { customEvent } from "vexo-analytics";
+
+/** "door_slam" / "Door" → "door slam" / "door". */
+const prettyLabel = (label: string): string =>
+  label.replace(/_/g, " ").toLowerCase();
+
+const describeIgnored = (decision: BarkDecision): string => {
+  if (decision.reason === "volume_change") {
+    return "Ignored a noise while the phone was being handled";
+  }
+  return decision.topLabel
+    ? `Ignored a sound that wasn't a dog (heard: ${prettyLabel(decision.topLabel)})`
+    : "Ignored a sound that wasn't a dog";
+};
+
+const describeStatus = (
+  status: ListeningStatus,
+  dogCheckActive: boolean,
+): string => {
+  switch (status) {
+    case "arming":
+      return "Getting to know the room…";
+    case "paused_playback":
+      return "Paused while the calming sound plays";
+    case "paused_volume":
+      return "Paused for a moment: phone being handled";
+    case "interrupted":
+      return "Paused: a call or another app is using the microphone";
+    case "listening":
+      return dogCheckActive
+        ? "Listening. Only dog sounds count"
+        : "Listening (loudness only)";
+  }
+};
 
 export default function ListeningScreen() {
   const router = useRouter();
@@ -56,6 +95,12 @@ export default function ListeningScreen() {
   const [triggerProgress, setTriggerProgress] = useState(0);
   const [noiseFloorDb, setNoiseFloorDb] = useState<number | null>(null);
   const [cooldownRemaining, setCooldownRemaining] = useState(0);
+  const [listeningStatus, setListeningStatus] =
+    useState<ListeningStatus>("arming");
+  const [dogCheckActive, setDogCheckActive] = useState(false);
+  /** Last loud sound that was heard but not counted, and why. */
+  const [lastIgnored, setLastIgnored] = useState<string | null>(null);
+  const [isTestingSound, setIsTestingSound] = useState(false);
   const [sessionStats, setSessionStats] = useState({
     barkCount: 0,
     soundsPlayed: 0,
@@ -80,11 +125,41 @@ export default function ListeningScreen() {
     [addBarkEvent],
   );
 
-  const handleFrame = useCallback((frame: DetectorFrame) => {
-    setCurrentLevel(frame.level);
-    setTriggerProgress(frame.triggerProgress);
-    setNoiseFloorDb(frame.noiseFloorDb);
+  const handleFrame = useCallback((update: ListeningUpdate) => {
+    setCurrentLevel(update.frame.level);
+    setTriggerProgress(update.frame.triggerProgress);
+    setNoiseFloorDb(update.frame.noiseFloorDb);
+    setListeningStatus(update.status);
+    setDogCheckActive(update.dogCheckActive);
   }, []);
+
+  const handleSoundIgnored = useCallback((decision: BarkDecision) => {
+    setLastIgnored(describeIgnored(decision));
+  }, []);
+
+  /**
+   * Lets the user set the phone's volume *before* the session starts. Pressing
+   * the volume buttons mid-session is loud at the microphone, so it now pauses
+   * detection briefly — better to get the volume right up front.
+   */
+  const handleTestSound = async () => {
+    const clip = recordings.find((r) => r.level === 1) ?? recordings[0];
+    if (!clip) {
+      Alert.alert(
+        "No sound yet 🎵",
+        "Record a calming message in Settings first.",
+      );
+      return;
+    }
+    setIsTestingSound(true);
+    try {
+      await audioService.playSound(clip.uri);
+    } catch {
+      Alert.alert("Couldn't play", "Try re-recording the sound in Settings.");
+    } finally {
+      setIsTestingSound(false);
+    }
+  };
 
   const handleCooldownUpdate = useCallback((remaining: number) => {
     setCooldownRemaining(remaining);
@@ -127,6 +202,9 @@ export default function ListeningScreen() {
     setShowTips(false);
 
     try {
+      // A test sound may still be playing through the shared audio session.
+      await audioService.stopSound();
+
       // Keep screen on while listening
       await activateKeepAwakeAsync();
 
@@ -134,6 +212,14 @@ export default function ListeningScreen() {
         onBarkDetected: handleBarkDetected,
         onFrame: handleFrame,
         onCooldownUpdate: handleCooldownUpdate,
+        onSoundIgnored: handleSoundIgnored,
+        onFatalError: () => {
+          Alert.alert(
+            "Listening stopped 🎧",
+            "The microphone stopped working. Please start the session again.",
+          );
+          handleStop("capture_error");
+        },
         onSoundLoadError: (level) => {
           Alert.alert(
             "Sound missing 🎵",
@@ -142,9 +228,12 @@ export default function ListeningScreen() {
         },
       });
 
+      setListeningStatus("arming");
+      setLastIgnored(null);
       await handler.startListening();
       startSession();
       setIsActive(true);
+      setDogCheckActive(handler.dogCheckActive);
       setSessionStats({ barkCount: 0, soundsPlayed: 0 });
 
       const startedSession = useAppStore.getState().currentSession;
@@ -152,6 +241,8 @@ export default function ListeningScreen() {
         screen: "listening",
         source: "button",
         session_id: startedSession?.id,
+        audio_engine: handler.engine,
+        classifier: handler.classifierName || "none",
       });
     } catch (error) {
       // handleStop early-returns when isListening is false, so it can't undo this.
@@ -167,7 +258,7 @@ export default function ListeningScreen() {
   };
 
   const handleStop = async (
-    reason: "user_stop" | "app_background" | "user_leave",
+    reason: "user_stop" | "app_background" | "user_leave" | "capture_error",
   ) => {
     // Prevent duplicate calls (e.g. from effect cleanup)
     if (!useAppStore.getState().isListening) return;
@@ -190,6 +281,8 @@ export default function ListeningScreen() {
     setCurrentLevel(null);
     setTriggerProgress(0);
     setNoiseFloorDb(null);
+    setListeningStatus("arming");
+    setLastIgnored(null);
     endSession();
 
     const session = useAppStore.getState().currentSession;
@@ -347,6 +440,12 @@ export default function ListeningScreen() {
                   Room: {describeNoiseFloor(noiseFloorDb)}
                 </Text>
               )}
+              <Text style={styles.statusLabel}>
+                {describeStatus(listeningStatus, dogCheckActive)}
+              </Text>
+              {lastIgnored !== null && (
+                <Text style={styles.ignoredLabel}>{lastIgnored}</Text>
+              )}
             </View>
           )}
         </Card>
@@ -404,13 +503,24 @@ export default function ListeningScreen() {
               style={styles.actionButton}
             />
           ) : (
-            <Button
-              title={DogText.startListening}
-              onPress={handleStartWithTips}
-              variant="primary"
-              size="large"
-              style={styles.actionButton}
-            />
+            <>
+              <Button
+                title={DogText.startListening}
+                onPress={handleStartWithTips}
+                variant="primary"
+                size="large"
+                style={styles.actionButton}
+              />
+              <Button
+                title="🔊 Test sound & set volume"
+                onPress={handleTestSound}
+                variant="outline"
+                size="medium"
+                loading={isTestingSound}
+                disabled={isTestingSound}
+                style={styles.testSoundButton}
+              />
+            </>
           )}
         </View>
 
@@ -442,7 +552,8 @@ export default function ListeningScreen() {
             <View style={styles.tipItem}>
               <Text style={styles.tipItemIcon}>🔊</Text>
               <Text style={styles.tipItemText}>
-                Make sure your phone&apos;s sound is turned on and volume is up
+                Set the volume now (try &quot;Test sound&quot;). Pressing the
+                volume buttons during a session pauses listening for a moment
               </Text>
             </View>
 
@@ -456,8 +567,8 @@ export default function ListeningScreen() {
             <View style={styles.tipItem}>
               <Text style={styles.tipItemIcon}>📱</Text>
               <Text style={styles.tipItemText}>
-                Place your phone somewhere it will always be near your dog and
-                let them enjoy time with their new digital friend
+                Place your phone near your dog and leave it still. The first
+                few seconds are spent learning how quiet the room is
               </Text>
             </View>
 
@@ -554,6 +665,19 @@ const styles = StyleSheet.create({
     color: Colors.textSecondary,
     marginTop: 2,
   },
+  statusLabel: {
+    fontSize: FontSizes.sm,
+    fontWeight: FontWeights.semibold,
+    color: Colors.textPrimary,
+    marginTop: Spacing.sm,
+    textAlign: "center",
+  },
+  ignoredLabel: {
+    fontSize: FontSizes.xs,
+    color: Colors.textSecondary,
+    marginTop: 2,
+    textAlign: "center",
+  },
   meterCard: {
     marginBottom: Spacing.md,
   },
@@ -605,6 +729,10 @@ const styles = StyleSheet.create({
   },
   actionButton: {
     width: "100%",
+  },
+  testSoundButton: {
+    width: "100%",
+    marginTop: Spacing.sm,
   },
   instructionsCard: {
     backgroundColor: Colors.secondary + "15",
